@@ -1,0 +1,1793 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Super Kart Racer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Segoe UI', Arial, sans-serif;
+  }
+  canvas {
+    background: #3a7d3a;
+    border: 3px solid #e94560;
+    border-radius: 8px;
+    box-shadow: 0 0 40px rgba(233,69,96,0.3);
+    image-rendering: pixelated;
+  }
+  #info {
+    position: fixed;
+    bottom: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: #888;
+    font-size: 13px;
+    font-family: monospace;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="info">←↑↓→ / WASD | E=usar item | SPACE=começar</div>
+<script>
+// ============================================================
+// SUPER KART RACER — Mario Kart–style top-down racer
+// Single-file HTML5 Canvas game. No dependencies.
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+// Responsive canvas sizing — keep 960x640 logical, scale to fit
+const LOGICAL_W = 960;
+const LOGICAL_H = 640;
+canvas.width = LOGICAL_W;
+canvas.height = LOGICAL_H;
+function resizeCanvas() {
+  const scale = Math.min(window.innerWidth / LOGICAL_W, window.innerHeight / LOGICAL_H) * 0.92;
+  canvas.style.width = Math.floor(LOGICAL_W * scale) + 'px';
+  canvas.style.height = Math.floor(LOGICAL_H * scale) + 'px';
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ============================================================
+// CONSTANTS
+// ============================================================
+const ROAD_HALF = 44;
+const ROAD_FULL = ROAD_HALF * 2;
+const CHECKPOINT_RADIUS = 55;
+const TOTAL_LAPS = 3;
+const GRAVITY_COLORS = ['#e94560', '#2ecc71', '#f1c40f', '#3498db'];
+const CAR_NAMES = ['VOCÊ', 'Koopa', 'Luigi', 'Toad'];
+const NUM_AI = 3;
+const POWERUP_INTERVAL = 180; // frames between spawns (~3s at 60fps)
+const POWERUP_TYPES = ['mushroom', 'shell', 'banana'];
+
+// ============================================================
+// TRACK DEFINITION — 12 control points forming closed circuit
+// ============================================================
+const TRACK_POINTS = [
+  { x: 480, y: 55  }, // 0  — start/finish (top center)
+  { x: 690, y: 68  }, // 1
+  { x: 810, y: 150 }, // 2
+  { x: 840, y: 280 }, // 3
+  { x: 790, y: 400 }, // 4
+  { x: 680, y: 470 }, // 5
+  { x: 480, y: 500 }, // 6
+  { x: 280, y: 470 }, // 7
+  { x: 170, y: 400 }, // 8
+  { x: 120, y: 280 }, // 9
+  { x: 150, y: 150 }, // 10
+  { x: 280, y: 68  }, // 11
+];
+
+// Track center — interpolate extra points for smooth rendering
+function buildTrackPolyline() {
+  const pts = [];
+  const segs = 8; // sub-segments per control segment
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    const a = TRACK_POINTS[i];
+    const b = TRACK_POINTS[(i + 1) % TRACK_POINTS.length];
+    for (let s = 0; s < segs; s++) {
+      const t = s / segs;
+      pts.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+    }
+  }
+  return pts;
+}
+const TRACK_POLYLINE = buildTrackPolyline();
+
+// Pre-compute grip marks (road texture)
+const GRIP_MARKS = [];
+function buildGripMarks() {
+  const marks = [];
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    const a = TRACK_POINTS[i];
+    const b = TRACK_POINTS[(i + 1) % TRACK_POINTS.length];
+    const steps = Math.floor(Math.hypot(b.x - a.x, b.y - a.y) / 25);
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps;
+      const px = a.x + (b.x - a.x) * t + (Math.sin(i * 137 + s * 79) * 3); // deterministic offset
+      const py = a.y + (b.y - a.y) * t + (Math.cos(i * 251 + s * 53) * 3);
+      const angle = Math.atan2(b.y - a.y, b.x - a.x) + Math.PI / 2;
+      const off = ROAD_HALF * 0.7;
+      marks.push({
+        x1: px + Math.cos(angle) * off,
+        y1: py + Math.sin(angle) * off,
+        x2: px - Math.cos(angle) * off,
+        y2: py - Math.sin(angle) * off,
+      });
+    }
+  }
+  return marks;
+}
+GRIP_MARKS.push(...buildGripMarks());
+
+// Pre-compute segment data for distance checks
+const TRACK_SEGMENTS = [];
+for (let i = 0; i < TRACK_POINTS.length; i++) {
+  const a = TRACK_POINTS[i];
+  const b = TRACK_POINTS[(i + 1) % TRACK_POINTS.length];
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  TRACK_SEGMENTS.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, dx, dy, len });
+}
+
+// Grass decoration — trees and bushes
+const DECORATIONS = [];
+function spawnDecorations() {
+  for (let i = 0; i < 48; i++) {
+    let x, y, valid;
+    let attempts = 0;
+    do {
+      x = 30 + Math.random() * (LOGICAL_W - 60);
+      y = 30 + Math.random() * (LOGICAL_H - 60);
+      valid = true;
+      // Must be outside the road
+      for (const seg of TRACK_SEGMENTS) {
+        const d = pointToSegmentDist(x, y, seg.ax, seg.ay, seg.bx, seg.by);
+        if (d < ROAD_HALF + 20) { valid = false; break; }
+      }
+      // Also keep away from other decorations
+      if (valid) {
+        for (const d of DECORATIONS) {
+          if (Math.hypot(d.x - x, d.y - y) < 50) { valid = false; break; }
+        }
+      }
+      attempts++;
+    } while (!valid && attempts < 50);
+    if (valid) {
+      DECORATIONS.push({
+        x, y,
+        r: 8 + Math.random() * 14,
+        shade: Math.random() * 0.3,
+        type: Math.random() < 0.7 ? 'tree' : 'bush'
+      });
+    }
+  }
+}
+spawnDecorations();
+
+// Decorations — spectator banners along the finish line
+const FLAGS = [];
+for (let i = 0; i < 10; i++) {
+  const t = i / 9;
+  // Finish line banner position (offset perpendicular to track)
+  const seg = TRACK_SEGMENTS[TRACK_SEGMENTS.length - 1]; // 11→0
+  const perpAngle = Math.atan2(seg.dy, seg.dx) - Math.PI / 2;
+  const perpDist = ROAD_HALF + 18 + (i % 5) * 30;
+  FLAGS.push({
+    x: seg.ax + seg.dx * t + Math.cos(perpAngle) * (i < 5 ? -perpDist : perpDist),
+    y: seg.ay + seg.dy * t + Math.sin(perpAngle) * (i < 5 ? -perpDist : perpDist),
+    color: i % 2 === 0 ? '#fff' : '#e74c3c',
+  });
+}
+
+// ============================================================
+// UTILITY FUNCTIONS
+// ============================================================
+function pointToSegmentDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - ax, py - ay);
+  let t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function closestSegment(px, py) {
+  let minD = Infinity, idx = 0;
+  for (let i = 0; i < TRACK_SEGMENTS.length; i++) {
+    const s = TRACK_SEGMENTS[i];
+    const d = pointToSegmentDist(px, py, s.ax, s.ay, s.bx, s.by);
+    if (d < minD) { minD = d; idx = i; }
+  }
+  return { index: idx, dist: minD };
+}
+
+function lerpAngle(a, b, t) {
+  let diff = b - a;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return a + diff * t;
+}
+
+function distPoint(x1, y1, x2, y2) {
+  return Math.hypot(x2 - x1, y2 - y1);
+}
+
+// Line segment intersection test
+function segIntersect(p1x, p1y, p2x, p2y, p3x, p3y, p4x, p4y) {
+  const d = (p2x - p1x) * (p4y - p3y) - (p2y - p1y) * (p4x - p3x);
+  if (Math.abs(d) < 0.0001) return false;
+  const t = ((p3x - p1x) * (p4y - p3y) - (p3y - p1y) * (p4x - p3x)) / d;
+  const u = ((p3x - p1x) * (p2y - p1y) - (p3y - p1y) * (p2x - p1x)) / d;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1;
+}
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function randInt(a, b) { return Math.floor(rand(a, b + 1)); }
+
+// ============================================================
+// POWER-UP SYSTEM
+// ============================================================
+class PowerUp {
+  constructor(x, y, type) {
+    this.x = x;
+    this.y = y;
+    this.type = type;
+    this.radius = 14;
+    this.alive = true;
+    this.spawnFrame = frameCount;
+    this.bob = Math.random() * Math.PI * 2;
+  }
+  
+  render(ctx) {
+    if (!this.alive) return;
+    this.bob += 0.04;
+    const bobY = Math.sin(this.bob) * 3;
+    const cx = this.x, cy = this.y + bobY;
+    
+    // Glow
+    const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 24);
+    grad.addColorStop(0, 'rgba(255,255,200,0.4)');
+    grad.addColorStop(1, 'rgba(255,255,200,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 24, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Box body
+    ctx.fillStyle = '#f39c12';
+    ctx.strokeStyle = '#e67e22';
+    ctx.lineWidth = 2;
+    ctx.fillRect(cx - 12, cy - 12, 24, 24);
+    ctx.strokeRect(cx - 12, cy - 12, 24, 24);
+    
+    // "?" icon
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('?', cx, cy + 1);
+  }
+  
+  getTypeLabel() {
+    const labels = { mushroom: '🍄', shell: '🐚', banana: '🍌' };
+    return labels[this.type] || '?';
+  }
+}
+
+class Projectile {
+  constructor(x, y, angle, type, owner) {
+    this.x = x;
+    this.y = y;
+    this.angle = angle;
+    this.type = type;
+    this.owner = owner;
+    this.speed = type === 'banana' ? 0 : 6;
+    this.alive = true;
+    this.radius = 10;
+    this.age = 0;
+    this.bob = 0;
+    
+    if (type === 'banana') {
+      // Dropped on track
+      this.x = x;
+      this.y = y;
+    }
+  }
+  
+  update() {
+    this.age++;
+    this.bob += 0.08;
+    
+    if (this.type === 'shell') {
+      this.x += Math.sin(this.angle) * this.speed;
+      this.y -= Math.cos(this.angle) * this.speed;
+      
+      // Off-track check
+      if (this.x < -20 || this.x > LOGICAL_W + 20 ||
+          this.y < -20 || this.y > LOGICAL_H + 20) {
+        this.alive = false;
+        return;
+      }
+      
+      // Check if still on road
+      const seg = closestSegment(this.x, this.y);
+      if (seg.dist > ROAD_HALF + 10) this.alive = false;
+    }
+    
+    // Banana stays where dropped
+    if (this.type === 'banana' && this.age > 600) {
+      this.alive = false; // Despawn after 10s
+    }
+  }
+  
+  render(ctx) {
+    if (!this.alive) return;
+    
+    if (this.type === 'shell') {
+      const s = 10 + Math.sin(this.bob) * 2;
+      ctx.fillStyle = '#27ae60';
+      ctx.strokeStyle = '#1e8449';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(this.x, this.y, s, s * 0.7, this.angle, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Highlights
+      ctx.fillStyle = '#2ecc71';
+      ctx.beginPath();
+      ctx.ellipse(this.x - 3, this.y - 3, 4, 3, this.angle, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    
+    if (this.type === 'banana') {
+      const by = this.y + Math.sin(this.bob) * 2;
+      // Banana body
+      ctx.fillStyle = '#f1c40f';
+      ctx.strokeStyle = '#d4a017';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.ellipse(this.x, by, 10, 6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // Tip
+      ctx.fillStyle = '#7d6608';
+      ctx.fillRect(this.x + 8, by - 3, 4, 6);
+    }
+  }
+}
+
+// ============================================================
+// CAR CLASS
+// ============================================================
+class Car {
+  constructor(x, y, angle, index, isPlayer) {
+    this.x = x;
+    this.y = y;
+    this.angle = angle;
+    this.speed = 0;
+    this.width = 18;
+    this.height = 22;
+    this.index = index;
+    this.isPlayer = isPlayer;
+    this.color = GRAVITY_COLORS[index] || '#fff';
+    this.name = CAR_NAMES[index] || `P${index}`;
+    
+    // Physics params
+    this.accel = 0.12;
+    this.brakeForce = 0.18;
+    this.maxSpeed = 4.0;
+    this.reverseMax = 2.0;
+    this.turnSpeed = 0.045;
+    this.drag = 0.015;
+    this.offRoadDrag = 0.08;
+    this.offRoadMaxSpeed = 3.0;
+    
+    // Lap tracking
+    this.nextCheckpoint = 1;
+    this.laps = 0;
+    this.finished = false;
+    this.finishTime = 0;
+    this.checkpointsPassed = new Set();
+    this.progress = 0; // 0-1 per lap
+    
+    // Effects
+    this.boostTimer = 0;
+    this.spinTimer = 0;
+    this.offRoadTimer = 0;
+    this.hitFlash = 0;
+    
+    // Power-up
+    this.powerUp = null;
+    this.usingPowerUp = false;
+    this.itemCooldown = 0;
+    
+    // AI state
+    this.targetIdx = 0; // next track point to aim at
+    this.aiSteer = 0;
+    this.aiSpeedTarget = this.maxSpeed * (0.55 + Math.random() * 0.15);
+    this.aiPersonality = 0.5 + Math.random() * 0.5; // 0.5-1.0 aggressiveness
+    
+    // Countdown rev boost (Mario Kart-style boost start)
+    this.revBoost = 0;
+    
+    // For progress calculation
+    this.progressValue = 0; // total progress around track (0 to NUM_SEGMENTS * TOTAL_LAPS)
+    
+    // Position history
+    this.prevX = x;
+    this.prevY = y;
+  }
+  
+  // ---------- PLAYER CONTROLS ----------
+  updatePlayer(keys) {
+    if (this.finished || this.spinTimer > 0) {
+      if (this.spinTimer > 0) this.spinTimer--;
+      return;
+    }
+    
+    // Acceleration
+    if (keys.up || keys.w || keys.KeyW || keys.ArrowUp) {
+      this.speed = Math.min(this.speed + this.accel, this.maxSpeed);
+      if (this.boostTimer > 0) {
+        this.speed = Math.min(this.speed + 0.08, this.maxSpeed * 1.5);
+      }
+    }
+    if (keys.down || keys.s || keys.KeyS || keys.ArrowDown) {
+      if (this.speed > 0.5) {
+        this.speed -= this.brakeForce;
+      } else {
+        this.speed = Math.max(this.speed - this.accel * 0.5, -this.reverseMax);
+      }
+    }
+    
+    // Steering
+    const speedRatio = Math.abs(this.speed) / this.maxSpeed;
+    const turnFactor = 0.4 + 0.6 * (1 - speedRatio); // More turn at low speed
+    if (keys.left || keys.a || keys.KeyA || keys.ArrowLeft) {
+      this.angle -= this.turnSpeed * turnFactor;
+    }
+    if (keys.right || keys.d || keys.KeyD || keys.ArrowRight) {
+      this.angle += this.turnSpeed * turnFactor;
+    }
+    
+    // Auto-steer toward next checkpoint when no steering keys pressed
+    const isSteering = keys.left || keys.a || keys.KeyA || keys.ArrowLeft ||
+                       keys.right || keys.d || keys.KeyD || keys.ArrowRight;
+    if (!isSteering) {
+      const cp = TRACK_POINTS[this.nextCheckpoint];
+      const tdx = cp.x - this.x;
+      const tdy = cp.y - this.y;
+      const targetAngle = Math.atan2(tdx, -tdy);
+      let diff = targetAngle - this.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      // Auto-steer strength — stronger when off-road to recover
+      const offRoadFactor = this.isCarOffRoad() ? 2.0 : 1.0;
+      const autoStrength = 0.005 * (1 + Math.abs(this.speed)) * offRoadFactor;
+      this.angle += Math.sign(diff) * Math.min(Math.abs(diff), autoStrength);
+    }
+    
+    // Use power-up
+    if (keys.e || keys.KeyE) {
+      this.usePowerUp();
+    }
+  }
+  
+  // ---------- AI CONTROLS ----------
+  updateAI() {
+    if (this.finished || this.spinTimer > 0) {
+      if (this.spinTimer > 0) this.spinTimer--;
+      return;
+    }
+    
+    // Target next track point
+    const target = TRACK_POINTS[this.targetIdx];
+    const dx = target.x - this.x;
+    const dy = target.y - this.y;
+    const targetAngle = Math.atan2(dx, -dy);
+    
+    // Steer toward target
+    let angleDiff = targetAngle - this.angle;
+    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    
+    const steer = Math.sign(angleDiff) * Math.min(Math.abs(angleDiff) * 2, this.turnSpeed * 1.2);
+    this.angle += steer;
+    
+    // Speed control with rubber-band AI
+    const distToTarget = Math.hypot(dx, dy);
+    
+    // Rubber-band: slow down when ahead of player
+    let rubberBand = 1.0;
+    let speedBoost = 1.0;
+    if (!this.isPlayer) {
+      // Find player and calculate lead
+      const playerCar = cars[0];
+      if (playerCar && !playerCar.finished) {
+        const myProg = this.calcProgress();
+        const playerProg = playerCar.calcProgress();
+        const lead = myProg - playerProg;
+        // Aggressive rubber-band: starts at 0.5 CP lead
+        if (lead > 0.5) {
+          const floor = lead > 8 ? 0.15 : (lead > 4 ? 0.25 : 0.4);
+          rubberBand = Math.max(floor, 1.0 - (lead - 0.5) * 0.18);
+        }
+        if (lead < -0.3) {
+          // Behind — moderate push to keep race close
+          speedBoost = Math.min(1.15, 1.0 + Math.abs(lead + 0.5) * 0.03);
+        }
+        // If AI is a full lap ahead, crawl
+        if (lead > 10) {
+          rubberBand = Math.min(rubberBand, 0.12);
+        }
+      }
+    }
+    
+    const currentTarget = this.aiSpeedTarget * rubberBand * speedBoost;
+    if (distToTarget < 60) {
+      // Slow down more for sharp turns
+      this.speed = Math.min(this.speed + this.accel * 0.4, currentTarget * 0.6);
+    } else {
+      this.speed = Math.min(this.speed + this.accel * 0.7, currentTarget);
+    }
+    
+    // Boost on straights
+    if (this.boostTimer > 0) {
+      this.speed = Math.min(this.speed + 0.05, this.maxSpeed * 1.3);
+    }
+    
+    // AI uses power-ups automatically
+    if (this.powerUp && this.itemCooldown <= 0) {
+      this.aiUsePowerUp();
+    }
+    this.itemCooldown--;
+    
+    // Update target checkpoint
+    if (distToTarget < CHECKPOINT_RADIUS * 1.5) {
+      this.targetIdx = (this.targetIdx + 1) % TRACK_POINTS.length;
+    }
+  }
+  
+  // ---------- COUNTDOWN REV (BOOST START) ----------
+  // Allows player (and AI) to build up speed during countdown
+  updateCountdownRev() {
+    if (this.isPlayer) {
+      // Player revs by holding W/Up
+      if (keys.up || keys.w || keys.KeyW || keys.ArrowUp) {
+        this.revBoost = Math.min(this.revBoost + 0.04, 2.5);
+      } else {
+        this.revBoost = Math.max(this.revBoost - 0.015, 0);
+      }
+    } else {
+      // AI revs at personality-variable rate (slower than player)
+      const rate = 0.01 + this.aiPersonality * 0.015;
+      this.revBoost = Math.min(this.revBoost + rate, 1.2 + Math.random() * 0.3);
+    }
+    
+    // Slight visual shake during rev
+    this.offRoadTimer = Math.max(this.offRoadTimer, this.revBoost > 0.5 ? 2 : 0);
+  }
+  
+  // ---------- POWER-UP METHODS ----------
+  usePowerUp() {
+    if (!this.powerUp) return false;
+    const type = this.powerUp;
+    this.powerUp = null;
+    
+    if (type === 'mushroom') {
+      this.boostTimer = 120; // 2 seconds at 60fps
+      return true;
+    }
+    if (type === 'shell') {
+      const shell = new Projectile(
+        this.x + Math.sin(this.angle) * 20,
+        this.y - Math.cos(this.angle) * 20,
+        this.angle, 'shell', this
+      );
+      projectiles.push(shell);
+      return true;
+    }
+    if (type === 'banana') {
+      const banana = new Projectile(this.x, this.y, 0, 'banana', this);
+      projectiles.push(banana);
+      return true;
+    }
+    return false;
+  }
+  
+  aiUsePowerUp() {
+    if (!this.powerUp) return;
+    const type = this.powerUp;
+    
+    if (type === 'mushroom') {
+      // Use immediately
+      this.powerUp = null;
+      this.boostTimer = 100;
+      this.itemCooldown = 60;
+    } else if (type === 'shell') {
+      // Fire if someone is ahead
+      const dx = Math.sin(this.angle);
+      const dy = -Math.cos(this.angle);
+      for (const other of cars) {
+        if (other === this) continue;
+        const relX = other.x - this.x;
+        const relY = other.y - this.y;
+        const dot = relX * dx + relY * dy;
+        const dist = Math.hypot(relX, relY);
+        if (dot > 0 && dist < 250) {
+          this.powerUp = null;
+          const shell = new Projectile(
+            this.x + dx * 20, this.y + dy * 20,
+            this.angle, 'shell', this
+          );
+          projectiles.push(shell);
+          this.itemCooldown = 30;
+          return;
+        }
+      }
+      // No target, keep item
+    } else if (type === 'banana') {
+      // Drop randomly, especially in corners
+      const seg = closestSegment(this.x, this.y);
+      if (seg.dist > ROAD_HALF * 0.6 || Math.random() < 0.005) {
+        this.powerUp = null;
+        const banana = new Projectile(this.x, this.y, 0, 'banana', this);
+        projectiles.push(banana);
+        this.itemCooldown = 90;
+      }
+    }
+  }
+  
+  pickupPowerUp(pu) {
+    this.powerUp = pu.type;
+  }
+  
+  // ---------- PHYSICS ----------
+  applyPhysics() {
+    if (this.finished) {
+      this.speed *= 0.9;
+      if (Math.abs(this.speed) < 0.01) this.speed = 0;
+      this.move();
+      return;
+    }
+    
+    // Boost timer
+    if (this.boostTimer > 0) {
+      this.boostTimer--;
+      // Extra push during boost
+      this.speed = Math.min(this.speed + 0.05, this.maxSpeed * 1.5);
+    }
+    
+    // Drag
+    const isOffRoad = this.isCarOffRoad();
+    if (isOffRoad) {
+      this.speed *= (1 - this.offRoadDrag);
+      this.speed = Math.max(-this.offRoadMaxSpeed, Math.min(this.speed, this.offRoadMaxSpeed));
+      this.offRoadTimer = 15;
+    } else {
+      this.speed *= (1 - this.drag);
+    }
+    
+    // Clamp speed
+    this.speed = Math.max(-this.reverseMax * 0.5, Math.min(this.speed, this.maxSpeed * (this.boostTimer > 0 ? 1.5 : 1)));
+    
+    // If very slow, stop
+    if (Math.abs(this.speed) < 0.02) this.speed = 0;
+    
+    this.hitFlash = Math.max(0, this.hitFlash - 1);
+    
+    this.move();
+  }
+  
+  move() {
+    this.prevX = this.x;
+    this.prevY = this.y;
+    this.x += Math.sin(this.angle) * this.speed;
+    this.y -= Math.cos(this.angle) * this.speed;
+    
+    // Soft canvas boundary — push back gently instead of hard clamping
+    const margin = 10;
+    if (this.x < margin) { this.x = margin + (margin - this.x) * 0.5; this.speed *= 0.85; }
+    if (this.x > LOGICAL_W - margin) { this.x = LOGICAL_W - margin - (this.x - (LOGICAL_W - margin)) * 0.5; this.speed *= 0.85; }
+    if (this.y < margin) { this.y = margin + (margin - this.y) * 0.5; this.speed *= 0.85; }
+    if (this.y > LOGICAL_H - margin) { this.y = LOGICAL_H - margin - (this.y - (LOGICAL_H - margin)) * 0.5; this.speed *= 0.85; }
+  }
+  
+  isCarOffRoad() {
+    const seg = closestSegment(this.x, this.y);
+    // Consider off-road if center of car is past road edge
+    return seg.dist > ROAD_HALF - 5;
+  }
+  
+  // ---------- CHECKPOINT / LAP SYSTEM ----------
+  updateCheckpoints() {
+    for (let i = 0; i < TRACK_POINTS.length; i++) {
+      const d = distPoint(this.x, this.y, TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+      if (d < CHECKPOINT_RADIUS && i === this.nextCheckpoint) {
+        if (this.nextCheckpoint === TRACK_POINTS.length - 1) {
+          this.nextCheckpoint = 0; // Last CP → aiming for finish line
+        } else if (this.nextCheckpoint === 0) {
+          // Crossed finish line = lap complete
+          this.laps++;
+          this.nextCheckpoint = 1;
+          if (this.laps >= TOTAL_LAPS && !this.finished) {
+            this.finished = true;
+            this.finishTime = frameCount;
+          }
+        } else {
+          this.nextCheckpoint++;
+        }
+        break;
+      }
+    }
+  }
+  
+  // Check finish line crossing (for instant lap detection)
+  checkFinishLineCrossing() {
+    const flSeg = TRACK_SEGMENTS[TRACK_SEGMENTS.length - 1]; // 11→0 is the finish line
+    if (segIntersect(this.prevX, this.prevY, this.x, this.y,
+                     flSeg.ax, flSeg.ay, flSeg.bx, flSeg.by)) {
+      // Crossed the finish line — check direction
+      const dx = this.x - this.prevX;
+      const dy = this.y - this.prevY;
+      const segDx = flSeg.dx;
+      const segDy = flSeg.dy;
+      // Forward = roughly perpendicular and in the right direction
+      const dot = dx * (-segDy) + dy * segDx; // Rotate seg by 90°
+      
+      if (dot > 0) {
+        // But only count if they've been going around properly
+        if (this.laps < TOTAL_LAPS && this.nextCheckpoint >= 5) {
+          // Force lap completion if crossing finish line forward
+          // This is a fallback in case checkpoints are missed
+        }
+      }
+    }
+  }
+  
+  // Calculate progress for position tracking (0 to NUM_SEGMENTS * TOTAL_LAPS)
+  calcProgress() {
+    let bestProg = this.laps * TRACK_POINTS.length;
+    
+    // Find current segment
+    const seg = closestSegment(this.x, this.y);
+    // Progress within current lap = nearest checkpoint index + fractional
+    let cpIdx = 0;
+    let minDist = Infinity;
+    for (let i = 0; i < TRACK_POINTS.length; i++) {
+      const d = distPoint(this.x, this.y, TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+      if (d < minDist) {
+        minDist = d;
+        cpIdx = i;
+      }
+    }
+    
+    // Fractional progress to next checkpoint
+    const nextIdx = (cpIdx + 1) % TRACK_POINTS.length;
+    const d1 = distPoint(this.x, this.y, TRACK_POINTS[cpIdx].x, TRACK_POINTS[cpIdx].y);
+    const d2 = distPoint(this.x, this.y, TRACK_POINTS[nextIdx].x, TRACK_POINTS[nextIdx].y);
+    const totalDist = distPoint(
+      TRACK_POINTS[cpIdx].x, TRACK_POINTS[cpIdx].y,
+      TRACK_POINTS[nextIdx].x, TRACK_POINTS[nextIdx].y
+    );
+    let frac = totalDist > 0 ? d1 / (d1 + d2) : 0;
+    frac = Math.max(0, Math.min(1, 1 - frac));
+    
+    // Map checkpoint index to progress (handle wrap-around with nextCheckpoint)
+    let progressInLap = cpIdx + frac;
+    // Adjust for wrap: if car is early in lap but checkpoint index shows high, 
+    // or vice versa, use nextCheckpoint to disambiguate
+    if (this.nextCheckpoint < 3 && cpIdx > this.nextCheckpoint + 5) {
+      // Probably wrong direction, estimate from nextCheckpoint
+      progressInLap = this.nextCheckpoint - 0.5;
+    }
+    if (this.nextCheckpoint > 8 && cpIdx < 3) {
+      progressInLap = progressInLap + TRACK_POINTS.length;
+    }
+    
+    bestProg += Math.max(0, Math.min(TRACK_POINTS.length, progressInLap));
+    this.progressValue = bestProg;
+    return bestProg;
+  }
+  
+  // ---------- RENDERING ----------
+  render(ctx) {
+    if (this.hitFlash > 0 && Math.floor(this.hitFlash / 3) % 2 === 0) {
+      // Flash when hit
+      ctx.globalAlpha = 0.5;
+    }
+    
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.rotate(this.angle);
+    
+    // Shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, this.width * 0.9, this.height * 0.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Car body
+    ctx.fillStyle = this.color;
+    ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+    ctx.lineWidth = 2;
+    roundRect(ctx, -this.width / 2, -this.height / 2, this.width, this.height, 4);
+    ctx.fill();
+    ctx.stroke();
+    
+    // Windshield
+    ctx.fillStyle = 'rgba(150,210,255,0.7)';
+    roundRect(ctx, -this.width / 2 + 2, -this.height / 2 + 3,
+              this.width - 4, this.height * 0.35, 2);
+    ctx.fill();
+    
+    // Back window
+    ctx.fillStyle = 'rgba(150,210,255,0.5)';
+    roundRect(ctx, -this.width / 2 + 3, this.height / 2 - this.height * 0.3,
+              this.width - 6, this.height * 0.2, 2);
+    ctx.fill();
+    
+    // Wheels
+    ctx.fillStyle = '#222';
+    const wheelW = 4, wheelH = 7;
+    const offsets = [
+      [-this.width / 2 - 1, -this.height / 2 + 5],
+      [this.width / 2 - 3, -this.height / 2 + 5],
+      [-this.width / 2 - 1, this.height / 2 - 5 - wheelH],
+      [this.width / 2 - 3, this.height / 2 - 5 - wheelH],
+    ];
+    for (const [wx, wy] of offsets) {
+      ctx.fillRect(wx, wy, wheelW, wheelH);
+    }
+    
+    // Headlights — bright circles at the front of the car
+    ctx.fillStyle = '#ffe066';
+    ctx.shadowColor = '#ffe066';
+    ctx.shadowBlur = 4;
+    ctx.beginPath();
+    ctx.arc(-this.width / 4, -this.height / 2 + 3, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(this.width / 4, -this.height / 2 + 3, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    
+    // Speed lines when boosting
+    if (this.boostTimer > 0) {
+      ctx.strokeStyle = `rgba(255,200,50,${0.3 + Math.random() * 0.4})`;
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i++) {
+        const sx = rand(-6, 6);
+        const sy = this.height / 2 + rand(5, 14);
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + rand(-3, 3), sy + rand(5, 10));
+        ctx.stroke();
+      }
+    }
+    
+    // Off-road dust
+    if (this.offRoadTimer > 0) {
+      ctx.fillStyle = `rgba(180,150,100,${0.2 + Math.random() * 0.2})`;
+      for (let i = 0; i < 2; i++) {
+        const dx = rand(-10, 10);
+        const dy = this.height / 2 + rand(3, 8);
+        ctx.beginPath();
+        ctx.arc(dx, dy, rand(2, 5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    
+    ctx.restore();
+    ctx.globalAlpha = 1;
+    
+    // Name tag
+    ctx.fillStyle = this.isPlayer ? '#fff' : 'rgba(255,255,255,0.6)';
+    ctx.font = '11px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(this.name, this.x, this.y - this.height / 2 - 10);
+    
+    // Player visual marker — glowing arrow above car
+    if (this.isPlayer) {
+      const pulse = 0.6 + Math.sin(frameCount * 0.08) * 0.4;
+      // Glow ring
+      ctx.strokeStyle = `rgba(255,215,0,${pulse * 0.3})`;
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.height * 0.8, 0, Math.PI * 2);
+      ctx.stroke();
+      // Arrow above
+      ctx.fillStyle = `rgba(255,215,0,${pulse})`;
+      ctx.font = 'bold 16px sans-serif';
+      ctx.fillText('▼', this.x, this.y - this.height / 2 - 24);
+    }
+    
+    // Power-up indicator above car
+    if (this.powerUp) {
+      const labels = { mushroom: '🍄', shell: '🐚', banana: '🍌' };
+      ctx.font = '16px serif';
+      ctx.fillText(labels[this.powerUp] || '?', this.x, this.y - this.height / 2 - 26);
+    }
+  }
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ============================================================
+// GAME STATE
+// ============================================================
+let frameCount = 0;
+let gameState = 'start'; // 'start' | 'countdown' | 'racing' | 'results'
+let countdownTimer = 0;
+let countdownNum = 3;
+let cars = [];
+let powerUps = [];
+let projectiles = [];
+let keys = {};
+let raceStartFrame = 0;
+let finishOrder = [];
+
+// ============================================================
+// INITIALIZE
+// ============================================================
+function initRace() {
+  cars = [];
+  powerUps = [];
+  projectiles = [];
+  finishOrder = [];
+  raceStartFrame = 0;
+  
+  // Starting positions — along finish line (between point 11 and point 0)
+  const flSeg = TRACK_SEGMENTS[TRACK_SEGMENTS.length - 1];
+  const perpAngle = Math.atan2(flSeg.dy, flSeg.dx);
+  // Forward direction = along the track from point 0→1 (~+3.5°)
+  const forwardAngle = Math.atan2(TRACK_POINTS[1].x - TRACK_POINTS[0].x, -(TRACK_POINTS[1].y - TRACK_POINTS[0].y));
+  
+  // Perpendicular to track direction (for grid spacing)
+  const gridAngle = perpAngle + Math.PI / 2;
+  const startX = (flSeg.ax + flSeg.bx) / 2;
+  const startY = (flSeg.ay + flSeg.by) / 2;
+  
+  const totalCars = 1 + NUM_AI;
+  // Ensure all cars fit within road width (ROAD_HALF=44), starting on-track
+  const maxSpread = ROAD_HALF * 1.4; // ~61.6 pixels total, well within road
+  const gridSpacing = maxSpread / Math.max(1, totalCars - 1);
+  // Build grid positions and swap player (i=0) to road-center position
+  const gridPositions = [];
+  for (let i = 0; i < totalCars; i++) gridPositions.push(i - (totalCars - 1) / 2);
+  const centerPos = -0.5; // nearest-to-center grid position
+  const swapIdx = gridPositions.indexOf(centerPos);
+  gridPositions[0] = centerPos;
+  gridPositions[swapIdx] = -((totalCars - 1) / 2);
+  for (let i = 0; i < totalCars; i++) {
+    const offset = gridPositions[i] * gridSpacing;
+    const x = startX + Math.cos(gridAngle) * offset;
+    const y = startY + Math.sin(gridAngle) * offset;
+    const car = new Car(x, y, forwardAngle, i, i === 0);
+    car.speed = 0; // all cars start stopped, rev during countdown
+    car.targetIdx = 1;
+    if (!car.isPlayer) {
+      car.aiSpeedTarget = car.maxSpeed * (0.35 + Math.random() * 0.15);
+    }
+    cars.push(car);
+  }
+}
+
+// ============================================================
+// SPAWN POWER-UPS ON TRACK
+// ============================================================
+let powerUpSpawnTimer = 60; // First spawn after 1 second
+
+function spawnTrackPowerUp() {
+  if (powerUps.length >= 5) return;
+  
+  // Choose a random position on the track
+  const segIdx = randInt(0, TRACK_SEGMENTS.length - 1);
+  const seg = TRACK_SEGMENTS[segIdx];
+  const t = Math.random();
+  const bx = seg.ax + seg.dx * t;
+  const by = seg.ay + seg.dy * t;
+  
+  // Offset perpendicular to place it on the road
+  const perpAngle = Math.atan2(seg.dy, seg.dx) + Math.PI / 2;
+  const offset = rand(-ROAD_HALF * 0.5, ROAD_HALF * 0.5);
+  const x = bx + Math.cos(perpAngle) * offset;
+  const y = by + Math.sin(perpAngle) * offset;
+  
+  const type = POWERUP_TYPES[randInt(0, POWERUP_TYPES.length - 1)];
+  powerUps.push(new PowerUp(x, y, type));
+}
+
+// ============================================================
+// COLLISION DETECTION
+// ============================================================
+function checkCarCollisions() {
+  for (let i = 0; i < cars.length; i++) {
+    for (let j = i + 1; j < cars.length; j++) {
+      const a = cars[i], b = cars[j];
+      const d = distPoint(a.x, a.y, b.x, b.y);
+      const minDist = (a.width + b.width) * 0.55;
+      if (d < minDist && d > 0) {
+        // Push apart
+        const overlap = minDist - d;
+        const nx = (b.x - a.x) / d;
+        const ny = (b.y - a.y) / d;
+        a.x -= nx * overlap * 0.5;
+        a.y -= ny * overlap * 0.5;
+        b.x += nx * overlap * 0.5;
+        b.y += ny * overlap * 0.5;
+        
+        // Speed transfer
+        const relSpeed = Math.abs(a.speed - b.speed) * 0.2;
+        a.speed = Math.max(0, a.speed - relSpeed * 0.3);
+        b.speed = Math.max(0, b.speed - relSpeed * 0.3);
+      }
+    }
+  }
+}
+
+function checkProjectileHits() {
+  for (let p = projectiles.length - 1; p >= 0; p--) {
+    const proj = projectiles[p];
+    if (!proj.alive) continue;
+    
+    for (const car of cars) {
+      if (car === proj.owner) continue;
+      if (car.finished || car.spinTimer > 0) continue;
+      
+      const d = distPoint(proj.x, proj.y, car.x, car.y);
+      if (d < proj.radius + car.width * 0.8) {
+        // HIT!
+        car.spinTimer = 45; // 0.75s spinout
+        car.speed *= 0.3;
+        car.hitFlash = 20;
+        proj.alive = false;
+        
+        // Particles
+        for (let i = 0; i < 8; i++) {
+          spawnParticle(car.x, car.y, car.color, 8);
+        }
+        break;
+      }
+    }
+    
+    // Shell hitting banana
+    if (proj.type === 'shell' && proj.alive) {
+      for (const other of projectiles) {
+        if (other === proj || !other.alive || other.type !== 'banana') continue;
+        if (distPoint(proj.x, proj.y, other.x, other.y) < 20) {
+          proj.alive = false;
+          other.alive = false;
+          for (let i = 0; i < 6; i++) spawnParticle(other.x, other.y, '#f1c40f', 6);
+          break;
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// PARTICLES
+// ============================================================
+let particles = [];
+function spawnParticle(x, y, color, life) {
+  particles.push({
+    x, y,
+    vx: rand(-3, 3),
+    vy: rand(-3, 3),
+    life: life || rand(10, 25),
+    maxLife: life || 20,
+    color: color || '#fff',
+    size: rand(2, 5),
+  });
+}
+
+// ============================================================
+// POSITION SORTING
+// ============================================================
+function getPositions() {
+  const progs = cars.map(c => ({ car: c, progress: c.calcProgress() }));
+  progs.sort((a, b) => b.progress - a.progress);
+  return progs;
+}
+
+// ============================================================
+// RENDERING — TRACK
+// ============================================================
+function renderTrack(ctx) {
+  // Grass
+  ctx.fillStyle = '#3a7d3a';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+  
+  // Grass pattern (lighter patches)
+  ctx.globalAlpha = 0.15;
+  for (let i = 0; i < 60; i++) {
+    const gx = (i * 137 + 50) % LOGICAL_W;
+    const gy = (i * 251 + 30) % LOGICAL_H;
+    ctx.fillStyle = i % 2 === 0 ? '#4a9d4a' : '#2a6d2a';
+    ctx.beginPath();
+    ctx.arc(gx, gy, 8 + (i % 5) * 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  
+  // Road edge (curb)
+  ctx.strokeStyle = '#888';
+  ctx.lineWidth = ROAD_FULL + 12;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    if (i === 0) ctx.moveTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+    else ctx.lineTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  
+  // Road surface
+  ctx.strokeStyle = '#555';
+  ctx.lineWidth = ROAD_FULL;
+  ctx.beginPath();
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    if (i === 0) ctx.moveTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+    else ctx.lineTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  
+  // Road texture (grip marks) — pre-computed, no frame jitter
+  ctx.strokeStyle = 'rgba(80,80,80,0.3)';
+  ctx.lineWidth = 1;
+  for (const g of GRIP_MARKS) {
+    ctx.beginPath();
+    ctx.moveTo(g.x1, g.y1);
+    ctx.lineTo(g.x2, g.y2);
+    ctx.stroke();
+  }
+  
+  // Center line (dashed)
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 16]);
+  ctx.lineCap = 'butt';
+  ctx.beginPath();
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    if (i === 0) ctx.moveTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+    else ctx.lineTo(TRACK_POINTS[i].x, TRACK_POINTS[i].y);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  ctx.setLineDash([]);
+  
+  // Red/white curbs on inside and outside edges
+  for (let i = 0; i < TRACK_POINTS.length; i++) {
+    const a = TRACK_POINTS[i];
+    const b = TRACK_POINTS[(i + 1) % TRACK_POINTS.length];
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    const steps = Math.floor(Math.hypot(b.x - a.x, b.y - a.y) / 14);
+    
+    for (let side = -1; side <= 1; side += 2) {
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps;
+        const px = a.x + (b.x - a.x) * t;
+        const py = a.y + (b.y - a.y) * t;
+        const perp = angle + Math.PI / 2 * side;
+        const dist = ROAD_HALF + 4;
+        const cx = px + Math.cos(perp) * dist;
+        const cy = py + Math.sin(perp) * dist;
+        ctx.fillStyle = s % 2 === 0 ? '#e74c3c' : '#fff';
+        const size = 6;
+        ctx.fillRect(cx - size / 2, cy - size / 2, size, size);
+      }
+    }
+  }
+  
+  // Finish line (checkered)
+  const flSeg = TRACK_SEGMENTS[TRACK_SEGMENTS.length - 1];
+  for (let s = -ROAD_HALF; s < ROAD_HALF; s += 10) {
+    for (let t = 0; t < 1; t += 0.05) {
+      const px = flSeg.ax + flSeg.dx * t;
+      const py = flSeg.ay + flSeg.dy * t;
+      const perp = Math.atan2(flSeg.dy, flSeg.dx) + Math.PI / 2;
+      const cx = px + Math.cos(perp) * s;
+      const cy = py + Math.sin(perp) * s;
+      const idx = Math.floor(s / 10) + Math.floor(t * 20);
+      ctx.fillStyle = idx % 2 === 0 ? '#222' : '#fff';
+      ctx.fillRect(cx - 4, cy - 4, 8, 8);
+    }
+  }
+  
+  // Decorations (trees, bushes)
+  for (const d of DECORATIONS) {
+    if (d.type === 'tree') {
+      // Shadow
+      ctx.fillStyle = 'rgba(0,0,0,0.15)';
+      ctx.beginPath();
+      ctx.ellipse(d.x + 3, d.y + 5, d.r * 0.9, d.r * 0.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Trunk
+      ctx.fillStyle = '#5d4037';
+      ctx.fillRect(d.x - 3, d.y + 2, 6, d.r * 0.6);
+      // Canopy
+      ctx.fillStyle = `rgb(${40 + d.shade * 20}, ${90 + d.shade * 40}, ${40})`;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y - 2, d.r, 0, Math.PI * 2);
+      ctx.fill();
+      // Highlights
+      ctx.fillStyle = `rgba(100,180,80,${0.2 + d.shade * 0.2})`;
+      ctx.beginPath();
+      ctx.arc(d.x - d.r * 0.3, d.y - d.r * 0.3, d.r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Bush
+      ctx.fillStyle = `rgb(${50}, ${100 + d.shade * 40}, ${45})`;
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r * 0.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgb(${60 + d.shade * 20}, ${120 + d.shade * 30}, ${50})`;
+      ctx.beginPath();
+      ctx.arc(d.x - d.r * 0.3, d.y - d.r * 0.2, d.r * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  
+  // Flags along finish
+  for (const f of FLAGS) {
+    ctx.fillStyle = f.color;
+    ctx.fillRect(f.x - 1, f.y - 6, 2, 12);
+    // Triangle flag
+    ctx.fillStyle = f.color;
+    ctx.beginPath();
+    ctx.moveTo(f.x + 1, f.y - 5);
+    ctx.lineTo(f.x + 12, f.y);
+    ctx.lineTo(f.x + 1, f.y + 5);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+// ============================================================
+// RENDERING — HUD
+// ============================================================
+function renderHUD(ctx) {
+  const positions = getPositions();
+  const player = cars[0];
+  const playerPos = positions.findIndex(p => p.car === player) + 1;
+  
+  // Background panel
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  roundRect(ctx, 8, 8, 240, 90, 8);
+  ctx.fill();
+  
+  // Position
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 22px monospace';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${playerPos}º / ${cars.length}`, 18, 16);
+  
+  // Speed
+  const speedKmh = Math.round(Math.abs(player.speed) * 30);
+  ctx.fillStyle = player.speed > 0 ? '#2ecc71' : '#e74c3c';
+  ctx.font = '16px monospace';
+  ctx.fillText(`${speedKmh} km/h`, 18, 44);
+  
+  // Laps
+  ctx.fillStyle = '#f1c40f';
+  ctx.font = 'bold 16px monospace';
+  ctx.fillText(`Volta ${Math.min(player.laps + 1, TOTAL_LAPS)}/${TOTAL_LAPS}`, 18, 66);
+  
+  // Power-up HUD (bottom center)
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  roundRect(ctx, LOGICAL_W / 2 - 55, LOGICAL_H - 58, 110, 42, 8);
+  ctx.fill();
+  ctx.font = '28px serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const labels = { mushroom: '🍄', shell: '🐚', banana: '🍌' };
+  if (player.powerUp) {
+    ctx.fillText(labels[player.powerUp] || '?', LOGICAL_W / 2, LOGICAL_H - 37);
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.font = '10px monospace';
+    ctx.fillText('[E] usar', LOGICAL_W / 2, LOGICAL_H - 18);
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.25)';
+    ctx.fillText('?', LOGICAL_W / 2, LOGICAL_H - 37);
+    ctx.fillStyle = 'rgba(255,255,255,0.2)';
+    ctx.font = '9px monospace';
+    ctx.fillText('sem item', LOGICAL_W / 2, LOGICAL_H - 18);
+  }
+  
+  // Boost indicator
+  if (player.boostTimer > 0) {
+    ctx.fillStyle = `rgba(255,200,50,${0.3 + Math.sin(frameCount * 0.3) * 0.3})`;
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText('⚡ BOOST!', LOGICAL_W - 16, 16);
+  }
+  
+  // Accelerate hint (first 3 seconds of race)
+  if (frameCount - raceStartFrame < 180 && player.speed < 1.0 && !player.finished) {
+    const pulse = 0.5 + Math.sin(frameCount * 0.12) * 0.5;
+    ctx.fillStyle = `rgba(255,255,100,${pulse})`;
+    ctx.font = 'bold 18px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('↑ ACELERE! (↑/W)', LOGICAL_W / 2, LOGICAL_H / 2 - 40);
+  }
+  
+  // Spinout indicator
+  if (player.spinTimer > 0) {
+    ctx.fillStyle = `rgba(255,50,50,${0.5 + Math.sin(frameCount * 0.5) * 0.3})`;
+    ctx.font = 'bold 14px monospace';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillText('💫 CAPOTOU!', LOGICAL_W - 16, 36);
+  }
+  
+  // Race positions (right side)
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  roundRect(ctx, LOGICAL_W - 148, LOGICAL_H - 32 - cars.length * 22, 140, 20 + cars.length * 22, 6);
+  ctx.fill();
+  ctx.font = '12px monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < positions.length; i++) {
+    const p = positions[i];
+    const y = LOGICAL_H - 20 - (positions.length - 1 - i) * 22;
+    ctx.fillStyle = p.car.color;
+    ctx.textAlign = 'left';
+    ctx.fillText(`${i + 1}º`, LOGICAL_W - 138, y);
+    ctx.fillText(p.car.name, LOGICAL_W - 110, y);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText(`L${Math.min(p.car.laps + 1, TOTAL_LAPS)}`, LOGICAL_W - 16, y);
+  }
+}
+
+// ============================================================
+// RENDERING — START SCREEN
+// ============================================================
+function renderStartScreen(ctx) {
+  renderTrack(ctx);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+  
+  // Title
+  ctx.fillStyle = '#e94560';
+  ctx.font = 'bold 56px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('SUPER KART', LOGICAL_W / 2, 140);
+  ctx.fillStyle = '#f1c40f';
+  ctx.fillText('RACER', LOGICAL_W / 2, 200);
+  
+  // Subtitle
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.font = '18px monospace';
+  ctx.fillText('🏁 Mario Kart–style Top-Down Racer 🏁', LOGICAL_W / 2, 260);
+  
+  // Instructions
+  ctx.fillStyle = '#aaa';
+  ctx.font = '15px monospace';
+  ctx.fillText('← → / A D  —  Steering', LOGICAL_W / 2, 330);
+  ctx.fillText('↑ / W  —  Accelerate', LOGICAL_W / 2, 354);
+  ctx.fillText('↓ / S  —  Brake / Reverse', LOGICAL_W / 2, 378);
+  ctx.fillText('E  —  Use Power-up', LOGICAL_W / 2, 402);
+  ctx.fillText('🍄 Speed Boost  |  🐚 Shell  |  🍌 Banana', LOGICAL_W / 2, 436);
+  
+  // 3 laps
+  ctx.fillStyle = '#f1c40f';
+  ctx.font = 'bold 14px monospace';
+  ctx.fillText(`${TOTAL_LAPS} voltas para vencer!`, LOGICAL_W / 2, 475);
+  
+  // Start prompt
+  const pulse = 0.5 + Math.sin(frameCount * 0.05) * 0.5;
+  ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+  ctx.font = 'bold 28px monospace';
+  ctx.fillText('PRESSIONE ESPAÇO', LOGICAL_W / 2, 550);
+  
+  // Boost start hint
+  ctx.fillStyle = 'rgba(255,255,200,0.4)';
+  ctx.font = '13px monospace';
+  ctx.fillText('💡 Dica: segure ↑/W durante a contagem regressiva para boost!', LOGICAL_W / 2, 595);
+}
+
+// ============================================================
+// RENDERING — COUNTDOWN
+// ============================================================
+function renderCountdown(ctx) {
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+  
+  const scale = 1 + Math.sin(countdownTimer * 0.15) * 0.1;
+  ctx.save();
+  ctx.translate(LOGICAL_W / 2, LOGICAL_H / 2);
+  ctx.scale(scale, scale);
+  
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 96px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  
+  const text = countdownNum > 0 ? countdownNum.toString() : 'GO!';
+  ctx.fillStyle = countdownNum === 0 ? '#2ecc71' : '#fff';
+  ctx.fillText(text, 0, 0);
+  
+  ctx.restore();
+  
+  // Rev indicator — shows player their boost level
+  const playerRev = cars[0].revBoost || 0;
+  if (playerRev > 0) {
+    const pct = Math.min(playerRev / 2.5, 1);
+    const barW = 120, barH = 8, barX = LOGICAL_W / 2 - barW / 2, barY = LOGICAL_H / 2 + 60;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(ctx, barX - 2, barY - 2, barW + 4, barH + 4, 4);
+    ctx.fill();
+    // Fill bar
+    const grad = ctx.createLinearGradient(barX, barY, barX + barW, barY);
+    grad.addColorStop(0, '#2ecc71');
+    grad.addColorStop(0.6, '#f1c40f');
+    grad.addColorStop(1, '#e74c3c');
+    ctx.fillStyle = grad;
+    roundRect(ctx, barX, barY, barW * pct, barH, 3);
+    ctx.fill();
+    // Label
+    ctx.fillStyle = playerRev > 1.5 ? '#f1c40f' : '#aaa';
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(playerRev > 1.5 ? 'BOOST START!' : 'Segure ↑/W', LOGICAL_W / 2, barY + barH + 4);
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.font = '12px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Segure ↑/W para boost na largada!', LOGICAL_W / 2, LOGICAL_H / 2 + 60);
+  }
+}
+
+// ============================================================
+// RENDERING — RESULTS SCREEN
+// ============================================================
+function renderResults(ctx) {
+  renderTrack(ctx);
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+  
+  ctx.fillStyle = '#f1c40f';
+  ctx.font = 'bold 44px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('🏆 RESULTADOS 🏆', LOGICAL_W / 2, 80);
+  
+  const positions = getPositions();
+  // Sort by finish time / progress
+  const sorted = [...cars].sort((a, b) => {
+    if (a.finished && b.finished) return a.finishTime - b.finishTime;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return b.calcProgress() - a.calcProgress();
+  });
+  
+  const medals = ['🥇', '🥈', '🥉', '4️⃣'];
+  
+  for (let i = 0; i < sorted.length; i++) {
+    const car = sorted[i];
+    const y = 170 + i * 90;
+    
+    // Podium effect for top 3
+    if (i < 3) {
+      ctx.fillStyle = `rgba(255,255,200,${0.08 + (3 - i) * 0.04})`;
+      roundRect(ctx, LOGICAL_W / 2 - 200, y - 20, 400, 70, 12);
+      ctx.fill();
+    }
+    
+    // Medal
+    ctx.font = '32px serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(medals[i] || '', LOGICAL_W / 2 - 150, y + 15);
+    
+    // Car color dot
+    ctx.fillStyle = car.color;
+    ctx.beginPath();
+    ctx.arc(LOGICAL_W / 2 - 90, y + 16, 10, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Name
+    ctx.fillStyle = car.isPlayer ? '#fff' : '#ccc';
+    ctx.font = 'bold 22px monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(car.name, LOGICAL_W / 2 - 70, y + 10);
+    
+    // Laps / progress
+    ctx.fillStyle = '#aaa';
+    ctx.font = '14px monospace';
+    ctx.fillText(`${car.laps}/${TOTAL_LAPS} voltas`, LOGICAL_W / 2 - 70, y + 36);
+    
+    // Finish status
+    if (car.finished) {
+      ctx.fillStyle = '#2ecc71';
+      ctx.font = '12px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText('✅ COMPLETOU', LOGICAL_W / 2 + 180, y + 14);
+    } else {
+      ctx.fillStyle = '#e74c3c';
+      ctx.font = '12px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText('⏳ EM PROGRESSO', LOGICAL_W / 2 + 180, y + 14);
+    }
+    
+    // Highlight player
+    if (car.isPlayer) {
+      ctx.strokeStyle = '#f1c40f';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      roundRect(ctx, LOGICAL_W / 2 - 205, y - 24, 410, 78, 12);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+  
+  // Restart prompt
+  const pulse = 0.5 + Math.sin(frameCount * 0.04) * 0.5;
+  ctx.fillStyle = `rgba(255,255,255,${pulse})`;
+  ctx.font = 'bold 20px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('PRESSIONE ESPAÇO PARA JOGAR NOVAMENTE', LOGICAL_W / 2, LOGICAL_H - 50);
+}
+
+// ============================================================
+// MAIN UPDATE LOOP
+// ============================================================
+function update() {
+  frameCount++;
+  
+  if (gameState === 'start') {
+    // Just waiting for spacebar
+    
+  } else if (gameState === 'countdown') {
+    countdownTimer++;
+    // Allow revving during countdown (Mario Kart boost start)
+    for (const car of cars) {
+      car.updateCountdownRev();
+    }
+    if (countdownTimer > 30) {
+      countdownTimer = 0;
+      countdownNum--;
+      if (countdownNum < 0) {
+        gameState = 'racing';
+        raceStartFrame = frameCount;
+        // Apply boost start — transfer revBoost to speed (player gets slight bonus)
+        for (const car of cars) {
+          const bonus = car.isPlayer ? 1.3 : 1.0;
+          car.speed = Math.min(car.revBoost * bonus, car.maxSpeed * 0.7);
+          car.revBoost = 0;
+          if (!car.isPlayer) {
+            car.targetIdx = 1;
+          }
+        }
+      }
+    }
+    
+  } else if (gameState === 'racing') {
+    // Update cars
+    for (const car of cars) {
+      if (car.isPlayer) {
+        car.updatePlayer(keys);
+      } else {
+        car.updateAI();
+      }
+      car.applyPhysics();
+      car.updateCheckpoints();
+      
+      // (finish is handled inside updateCheckpoints)
+    }
+    
+    // Check car-car collisions
+    checkCarCollisions();
+    
+    // Update projectiles
+    for (const p of projectiles) {
+      p.update();
+    }
+    projectiles = projectiles.filter(p => p.alive);
+    
+    // Check projectile hits
+    checkProjectileHits();
+    
+    // Spawn power-ups
+    powerUpSpawnTimer--;
+    if (powerUpSpawnTimer <= 0) {
+      spawnTrackPowerUp();
+      powerUpSpawnTimer = randInt(120, 240); // 2-4 seconds
+    }
+    
+    // Update power-ups (check collection)
+    for (let pi = powerUps.length - 1; pi >= 0; pi--) {
+      const pu = powerUps[pi];
+      if (!pu.alive) { powerUps.splice(pi, 1); continue; }
+      
+      for (const car of cars) {
+        if (car.finished) continue;
+        if (!car.powerUp && distPoint(car.x, car.y, pu.x, pu.y) < 30) {
+          car.pickupPowerUp(pu);
+          pu.alive = false;
+          for (let i = 0; i < 10; i++) spawnParticle(pu.x, pu.y, '#f39c12', 15);
+          break;
+        }
+      }
+      
+      if (!pu.alive) powerUps.splice(pi, 1);
+    }
+    
+    // Update particles
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vx *= 0.95;
+      p.vy *= 0.95;
+      p.life--;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+    
+    // Check if race is over (all finished or one player finished)
+    let finishedCount = cars.filter(c => c.finished).length;
+    if (finishedCount >= cars.length || cars[0].finished) {
+      // Give it a moment, then show results
+      if (frameCount - Math.min(...cars.filter(c => c.finished).map(c => c.finishTime)) > 90) {
+        gameState = 'results';
+      }
+    }
+    
+    // If player finishes, wait for AI to finish or timeout
+    if (cars[0].finished && finishedCount < cars.length) {
+      // Continue racing
+    }
+    
+    // Timeout after 5000 frames (~83 seconds)
+    if (frameCount - raceStartFrame > 5000) {
+      gameState = 'results';
+    }
+  }
+  
+  // Sort by progress for AI targeting updates
+  // (AI already manages its own targeting)
+}
+
+// ============================================================
+// MAIN RENDER LOOP
+// ============================================================
+function render() {
+  ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+  
+  if (gameState === 'start') {
+    renderStartScreen(ctx);
+    
+  } else if (gameState === 'countdown') {
+    renderTrack(ctx);
+    // Render cars at starting positions
+    for (const car of cars) car.render(ctx);
+    // Items
+    for (const pu of powerUps) pu.render(ctx);
+    for (const p of projectiles) p.render(ctx);
+    // Particles
+    for (const pt of particles) {
+      ctx.globalAlpha = pt.life / pt.maxLife;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.size * (pt.life / pt.maxLife), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    renderCountdown(ctx);
+    
+  } else if (gameState === 'racing') {
+    renderTrack(ctx);
+    // Items
+    for (const pu of powerUps) pu.render(ctx);
+    for (const p of projectiles) p.render(ctx);
+    // Cars
+    for (const car of cars) car.render(ctx);
+    // Particles
+    for (const pt of particles) {
+      ctx.globalAlpha = pt.life / pt.maxLife;
+      ctx.fillStyle = pt.color;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.size * (pt.life / pt.maxLife), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    renderHUD(ctx);
+    
+  } else if (gameState === 'results') {
+    renderResults(ctx);
+  }
+}
+
+// ============================================================
+// GAME LOOP
+// ============================================================
+function gameLoop() {
+  update();
+  render();
+  requestAnimationFrame(gameLoop);
+}
+
+// ============================================================
+// INPUT HANDLING
+// ============================================================
+document.addEventListener('keydown', (e) => {
+  keys[e.key] = true;
+  keys[e.code] = true;
+  
+  // Space — start / restart
+  if (e.key === ' ' || e.code === 'Space') {
+    e.preventDefault();
+    if (gameState === 'start') {
+      initRace();
+      countdownTimer = 0;
+      countdownNum = 3;
+      gameState = 'countdown';
+    } else if (gameState === 'results') {
+      initRace();
+      gameState = 'start';
+    }
+  }
+  
+  // E — use power-up (handled in player update)
+  // Also prevent default for arrow keys
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+    e.preventDefault();
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  keys[e.key] = false;
+  keys[e.code] = false;
+});
+
+// Prevent page scroll on arrow keys
+window.addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+    e.preventDefault();
+  }
+}, { passive: false });
+
+// ============================================================
+// START
+// ============================================================
+initRace();
+gameLoop();
+
+console.log('🏁 Super Kart Racer loaded! Press SPACE to start.');
+</script>
+</body>
+</html>
